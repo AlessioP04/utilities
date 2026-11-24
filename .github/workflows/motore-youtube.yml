@@ -1,0 +1,72 @@
+# YouTube cambia spesso e i downloader smettono di funzionare finché non vengono corretti. Le correzioni arrivano
+# in NewPipeExtractor, il motore usato dall'app: ogni giorno questo workflow controlla se ne è uscita una nuova
+# versione e, se compila e i test passano, pubblica da solo una nuova versione dell'app (patch +1).
+# L'app la segnala all'apertura con il banner "Nuova versione".
+name: Motore YouTube
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: C'è una nuova versione del motore?
+        id: check
+        run: |
+          latest=$(gh api repos/TeamNewPipe/NewPipeExtractor/releases/latest --jq .tag_name)
+          current=$(grep -oP '^newpipeExtractor = "\K[^"]+' android/gradle/libs.versions.toml)
+          echo "Motore attuale: $current, ultimo: $latest"
+          if [ -z "$latest" ] || [ "$latest" = "$current" ]; then
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sed -i "s/^newpipeExtractor = \".*\"/newpipeExtractor = \"$latest\"/" android/gradle/libs.versions.toml
+          last=$(git tag --list 'v*.*.*' --sort=-v:refname | head -1)
+          IFS=. read -r major minor patch <<< "${last:-v0.0.0}"
+          major=${major#v}
+          if [ "$patch" -ge 99 ]; then minor=$((minor + 1)); patch=0; else patch=$((patch + 1)); fi
+          echo "update=true" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "next=v$major.$minor.$patch" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v5
+        if: steps.check.outputs.update == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v5
+        if: steps.check.outputs.update == 'true'
+
+      - name: Verifica che tutto compili
+        if: steps.check.outputs.update == 'true'
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug --console=plain
+
+      - name: Pubblica la nuova versione
+        if: steps.check.outputs.update == 'true'
+        env:
+          LATEST: ${{ steps.check.outputs.latest }}
+          NEXT: ${{ steps.check.outputs.next }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Motore YouTube aggiornato a $LATEST"
+          git tag "$NEXT"
+          git push origin HEAD "$NEXT"
+          # i tag creati da un workflow non avviano altri workflow: la release si lancia esplicitamente
+          gh workflow run release.yml -f tag="$NEXT"

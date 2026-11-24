@@ -1,0 +1,64 @@
+# Pubblica l'APK firmato in una Release di GitHub quando si crea un tag vX.Y.Z:
+#   git tag v0.2.0 && git push origin v0.2.0
+# Si può anche lanciare a mano (o dal workflow del motore YouTube) indicando il tag.
+# La chiave di firma è nei secret del repo (copia di sicurezza fuori dal repo, vedi README).
+name: Release app
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da pubblicare (es. v0.2.0), già esistente"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Chiave di firma
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Test e build firmata
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          version="${TAG#v}"
+          ./gradlew testDebugUnitTest assembleRelease -PappVersion="$version" --console=plain
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/utilities-$version.apk"
+
+      - name: Verifica firma
+        run: |
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "$RUNNER_TEMP"/utilities-*.apk | grep -E "Signer|DN"
+          "$apksigner" verify --print-certs "$RUNNER_TEMP"/utilities-*.apk | grep -q "CN=utilities"
+
+      - name: Pubblica la release
+        run: |
+          gh release create "$TAG" "$RUNNER_TEMP"/utilities-*.apk \
+            --title "Utilities $TAG" --generate-notes --latest
